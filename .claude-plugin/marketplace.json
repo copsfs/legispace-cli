@@ -1,0 +1,57 @@
+{
+  "uuid": "ca9d0f28-8958-408b-9d67-423615b3075f",
+  "name": "legispace-plugins",
+  "iconPath": "icon.svg",
+  "owner": {
+    "name": "LegiSpace"
+  },
+  "i18n": {
+    "cs": {
+      "displayName": "LegiSpace",
+      "description": "Doplňky LegiSpace pro CODEXIS AI."
+    },
+    "en": {
+      "displayName": "LegiSpace",
+      "description": "LegiSpace plugins for CODEXIS AI."
+    },
+    "sk": {
+      "displayName": "LegiSpace",
+      "description": "Doplnky LegiSpace pre CODEXIS AI."
+    }
+  },
+  "plugins": [
+    {
+      "uuid": "a955ab2a-a92e-49e2-ad1f-f42089d09c11",
+      "name": "legispace",
+      "description": "LegiSpace practice management – clients, cases, deadlines, unbilled work and time reporting",
+      "source": "./plugins/legispace",
+      "category": "legal",
+      "i18n": {
+        "cs": {
+          "displayName": "LegiSpace",
+          "description": "Přístup do LegiSpace – klienti, spisy, lhůty, nevyfakturovaná práce a vykazování času.",
+          "tagLabels": {
+            "legal": "Právo",
+            "practice-management": "Řízení kanceláře"
+          }
+        },
+        "en": {
+          "displayName": "LegiSpace",
+          "description": "Access LegiSpace – clients, cases, deadlines, unbilled work and time reporting.",
+          "tagLabels": {
+            "legal": "Law",
+            "practice-management": "Practice Management"
+          }
+        },
+        "sk": {
+          "displayName": "LegiSpace",
+          "description": "Prístup do LegiSpace – klienti, spisy, lehoty, nevyfakturovaná práca a vykazovanie času.",
+          "tagLabels": {
+            "legal": "Právo",
+            "practice-management": "Riadenie kancelárie"
+          }
+        }
+      }
+    }
+  ]
+}

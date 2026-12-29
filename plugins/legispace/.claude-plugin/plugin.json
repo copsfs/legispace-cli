@@ -1,0 +1,53 @@
+{
+  "uuid": "5594a15a-04e5-4a53-b594-4987f59feee0",
+  "name": "legispace",
+  "iconPath": "icon.svg",
+  "version": "0.1.1",
+  "description": "LegiSpace practice management – clients, cases, deadlines, unbilled work and time reporting",
+  "author": {
+    "name": "LegiSpace"
+  },
+  "keywords": [
+    "legispace",
+    "clients",
+    "cases",
+    "deadlines",
+    "timesheet",
+    "billing"
+  ],
+  "license": "PROPRIETARY",
+  "tags": [
+    "legal",
+    "practice-management"
+  ],
+  "i18n": {
+    "cs": {
+      "displayName": "LegiSpace",
+      "description": "Přístup do LegiSpace – klienti, spisy, lhůty, nevyfakturovaná práce a vykazování času.",
+      "tagLabels": {
+        "legal": "Právo",
+        "practice-management": "Řízení kanceláře"
+      }
+    },
+    "en": {
+      "displayName": "LegiSpace",
+      "description": "Access LegiSpace – clients, cases, deadlines, unbilled work and time reporting.",
+      "tagLabels": {
+        "legal": "Law",
+        "practice-management": "Practice Management"
+      }
+    },
+    "sk": {
+      "displayName": "LegiSpace",
+      "description": "Prístup do LegiSpace – klienti, spisy, lehoty, nevyfakturovaná práca a vykazovanie času.",
+      "tagLabels": {
+        "legal": "Právo",
+        "practice-management": "Riadenie kancelárie"
+      }
+    }
+  },
+  "postInstall": "bash \"${PLUGIN_DIR}/hooks/install-binaries.sh\"",
+  "postUninstall": "bash \"${PLUGIN_DIR}/hooks/uninstall-binaries.sh\"",
+  "onUpdate": "bash \"${PLUGIN_DIR}/hooks/install-binaries.sh\"",
+  "skills": "./skills"
+}

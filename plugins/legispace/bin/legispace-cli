@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""legispace-cli - work with LegiSpace clients, cases and time reports.
+
+Results are printed to stdout as JSON. Errors go to stderr as "ERROR: ...".
+
+Exit codes: 0 success, 1 LegiSpace or network error, 2 bad arguments,
+3 not configured or token rejected, 4 not found, 5 access denied.
+"""
+
+# Standard library only and a single file, so it runs from the plugin folder without installation.
+# It talks to the LegiSpace MCP endpoint because that is the only one accepting permanent tokens.
+
+import argparse
+import datetime
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.1"
+APP = "legispace"
+TOKEN_KEY = "CODEXIS_PLUGIN_LEGISPACE_TOKEN"
+URL_KEY = "CODEXIS_PLUGIN_LEGISPACE_URL"
+TOKEN_PREFIX = "lspt_"
+URL_FORMAT = "https://<host>/t/<tenant>/mcp"
+PROTOCOL_VERSION = "2025-06-18"
+TIMEOUT_SECONDS = 60
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+CASE_STATUSES = ("New", "Processing", "Finished", "Archived", "ToShred", "Shredded")
+
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
+EXIT_AUTH = 3
+EXIT_NOT_FOUND = 4
+EXIT_FORBIDDEN = 5
+
+SETUP_HINT = (
+    "Generate a permanent token in LegiSpace (user settings > Tokens) and run: "
+    "legispace-cli settings set --url <LegiSpace MCP address> --token <token>"
+)
+
+
+class CliError(Exception):
+    def __init__(self, message, exit_code=EXIT_FAILURE):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+# --- Settings ---------------------------------------------------------------
+
+
+def env_file():
+    """The app's .env file. CODEXIS writes it (`cdxctl appenv`); this program only reads it."""
+    homes = [os.environ.get("CODEXIS_PUBLIC_USER_HOME"), str(Path.home())]
+    paths = [Path(home) / ".cdx" / "apps" / APP / ".env" for home in homes if home]
+    return next((path for path in paths if path.is_file()), paths[0])
+
+
+def read_env_file():
+    try:
+        lines = env_file().read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise CliError(f"Cannot read the settings file: {e}", EXIT_AUTH) from e
+
+    values = {}
+    for line in lines:
+        name, separator, value = line.strip().partition("=")
+        if separator and not name.startswith("#"):
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            values[name.strip()] = value
+    return values
+
+
+def read_setting(name):
+    """Returns (value, source); the environment wins over the .env file."""
+    if os.environ.get(name):
+        return os.environ[name].strip(), "environment"
+    value = read_env_file().get(name)
+    return (value, "settings file") if value else (None, None)
+
+
+def check_token(token):
+    """Keeps other secrets, such as a password pasted by mistake, from being sent."""
+    if not re.fullmatch(re.escape(TOKEN_PREFIX) + r"[A-Za-z0-9_.-]+", token):
+        raise CliError(
+            f"This is not a LegiSpace permanent token (it starts with {TOKEN_PREFIX}).", EXIT_AUTH)
+
+
+def check_url(url):
+    """Checks that the token can be sent to the address safely. The address itself is used as given."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, _ = parts.hostname, parts.port
+    except ValueError as e:
+        raise CliError(f"Invalid LegiSpace MCP address: {e}", EXIT_USAGE) from e
+    if (parts.scheme not in ("https", "http") or not host or parts.username is not None
+            or parts.path in ("", "/") or not re.fullmatch(r"[!-~]+", url)):
+        raise CliError(f"Give the full LegiSpace MCP address: {URL_FORMAT}", EXIT_USAGE)
+    if parts.scheme == "http" and host not in LOCAL_HOSTS:
+        raise CliError("The LegiSpace MCP address must use https.", EXIT_USAGE)
+
+
+def mask(token):
+    return f"{token[:9]}…{token[-4:]}" if len(token) > 20 else "…"
+
+
+def configured_client():
+    token, _ = read_setting(TOKEN_KEY)
+    url, _ = read_setting(URL_KEY)
+    if not token or not url:
+        missing = " and ".join(
+            name for name, value in (("token", token), ("address", url)) if not value)
+        raise CliError(f"The LegiSpace {missing} is not set. {SETUP_HINT}", EXIT_AUTH)
+    return Client(url, token)
+
+
+def run_appenv(*args):
+    program = shutil.which("cdxctl")
+    if not program:
+        fallback = Path.home() / ".local" / "bin" / "cdxctl"
+        if not fallback.is_file():
+            raise CliError(
+                "cdxctl was not found, so settings cannot be stored. Outside CODEXIS, set the "
+                f"{URL_KEY} and {TOKEN_KEY} environment variables instead.")
+        program = str(fallback)
+    try:
+        result = subprocess.run(
+            [program, "appenv", APP, *args],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        # The exception text would contain the command line, and with it the token
+        raise CliError(f"cdxctl could not be run ({type(e).__name__}).") from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
+        for value in args[2:]:
+            detail = detail.replace(value, "***")
+        raise CliError(f"cdxctl appenv failed with code {result.returncode}: {detail}")
+
+
+# --- LegiSpace client -------------------------------------------------------
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would send the token on to the redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Client:
+    def __init__(self, url, token):
+        check_url(url)
+        check_token(token)
+        self._endpoint = url
+        self._headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": f"legispace-cli/{VERSION}",
+        }
+        self._opener = urllib.request.build_opener(NoRedirect)
+        self._next_id = 0
+        self._initialized = False
+
+    def list_tools(self):
+        tools, cursor = [], None
+        while True:
+            page = self._request("tools/list", {"cursor": cursor} if cursor else {})
+            tools += page.get("tools", [])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return tools
+
+    def call(self, tool, arguments, writes=False):
+        """Calls a tool and returns the `data` of its {status, data, error} result."""
+        self._initialize()
+        try:
+            result = self._request("tools/call", {"name": tool, "arguments": arguments})
+        except ConnectionLost as e:
+            if writes:
+                raise CliError(
+                    f"{e} It is NOT known whether the change was saved. Check in LegiSpace "
+                    "before trying again, or it may be saved twice.") from e
+            raise
+
+        text = "\n".join(
+            block.get("text", "") for block in result.get("content", []) if block.get("type") == "text")
+        if result.get("isError"):
+            raise CliError(text or "LegiSpace could not process the request.")
+
+        payload = result.get("structuredContent")
+        if payload is None:
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                return text
+        if not isinstance(payload, dict) or "status" not in payload:
+            return payload
+
+        status = payload["status"]
+        if status == "Success":
+            return payload.get("data")
+        message = payload.get("error")
+        if status == "NotFound":
+            raise CliError(message or "Not found.", EXIT_NOT_FOUND)
+        if status in ("Forbidden", "Unauthorized"):
+            raise CliError(message or "You do not have access to this record.", EXIT_FORBIDDEN)
+        raise CliError(message or f"LegiSpace returned the status {status}.")
+
+    def _initialize(self):
+        if self._initialized:
+            return
+        self._initialized = True
+        self._request("initialize", {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "legispace-cli", "version": VERSION},
+        })
+        self._headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _request(self, method, params):
+        if method != "initialize":
+            self._initialize()
+        self._next_id += 1
+        request_id = self._next_id
+        body = self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        for message in parse_messages(body):
+            if isinstance(message, dict) and message.get("id") == request_id:
+                if "error" in message:
+                    detail = message["error"].get("message") or "unknown error"
+                    raise CliError(f"LegiSpace refused the request: {detail}")
+                return message.get("result") or {}
+        raise ConnectionLost("LegiSpace sent an incomplete response.")
+
+    def _send(self, message):
+        request = urllib.request.Request(
+            self._endpoint, data=json.dumps(message).encode("utf-8"), headers=self._headers, method="POST")
+        try:
+            with self._opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+                return response.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            raise http_error(e) from None
+        except (OSError, http.client.HTTPException) as e:
+            reason = getattr(e, "reason", None) or e or type(e).__name__
+            host = urllib.parse.urlsplit(self._endpoint).netloc
+            raise ConnectionLost(
+                f"The connection to LegiSpace failed ({reason}). If this keeps happening, "
+                f"{host} may need to be allowed in the CODEXIS network settings.") from None
+
+
+class ConnectionLost(CliError):
+    """The request may or may not have been processed."""
+
+
+def http_error(error):
+    code = error.code
+    if code == 401:
+        return CliError(
+            "LegiSpace rejected the token. It may have been removed, the address may belong to "
+            f"another organisation or environment, or MCP may be turned off for your organisation. {SETUP_HINT}",
+            EXIT_AUTH)
+    if code == 403:
+        return CliError("LegiSpace denied access.", EXIT_FORBIDDEN)
+    if 300 <= code < 400:
+        return CliError(
+            "The LegiSpace address redirects elsewhere. Set the MCP address itself.", EXIT_AUTH)
+    if code == 404:
+        return CliError(f"There is no LegiSpace MCP at this address. It should look like {URL_FORMAT}", EXIT_AUTH)
+    if code >= 500:
+        return ConnectionLost(f"LegiSpace failed with HTTP {code}.")
+    return CliError(f"LegiSpace returned HTTP {code}.")
+
+
+def parse_messages(body):
+    """The server answers with either plain JSON or an event stream."""
+    try:
+        if not re.match(r"\s*(event|data|id|retry)?:", body):
+            return [json.loads(body)] if body.strip() else []
+        events = re.split(r"\r?\n\r?\n", body)
+        data = ["\n".join(line[5:].lstrip(" ") for line in event.splitlines() if line.startswith("data:"))
+                for event in events]
+        return [json.loads(item) for item in data if item.strip()]
+    except ValueError:
+        raise ConnectionLost("LegiSpace sent a response that could not be read.") from None
+
+
+# --- Commands ---------------------------------------------------------------
+
+
+def cmd_overview(args):
+    return configured_client().call("get_daily_overview", {"today": args.date} if args.date else {})
+
+
+def cmd_client_search(args):
+    return configured_client().call(
+        "search_clients_by_name", {"clientNameQuery": args.name, "top": args.limit})
+
+
+def cmd_client_find(args):
+    return configured_client().call("search_clients_by_business_id", {"businessId": args.business_id})
+
+
+def cmd_client_get(args):
+    return configured_client().call("get_client", {"clientId": args.client_id})
+
+
+def cmd_client_profile(args):
+    return configured_client().call("get_client_profile", {"clientId": args.client_id})
+
+
+def cmd_client_cases(args):
+    return configured_client().call("list_client_cases", {"clientId": args.client_id})
+
+
+def cmd_case_search(args):
+    return configured_client().call("search_cases_by_name", {
+        "nameQuery": args.name,
+        # Both filters are required by the tool's schema, even when unused
+        "clientIdFilter": args.client,
+        "caseStatusFilter": args.status,
+        "limit": args.limit,
+    })
+
+
+def cmd_case_get(args):
+    return configured_client().call("get_case", {"caseId": args.case_id})
+
+
+def cmd_work_item_add(args):
+    if (args.minutes is None) == (args.start is None and args.end is None):
+        raise CliError("Give either --minutes, or both --from and --to.", EXIT_USAGE)
+    if args.minutes is None and (args.start is None or args.end is None):
+        raise CliError("--from and --to must be given together.", EXIT_USAGE)
+    if args.minutes is None and args.end <= args.start:
+        raise CliError("--to must be later than --from.", EXIT_USAGE)
+    if not args.activity.strip():
+        raise CliError("--activity must not be empty.", EXIT_USAGE)
+
+    arguments = {"caseId": args.case, "date": args.date, "activity": args.activity}
+    if args.minutes is not None:
+        arguments["durationMinutes"] = args.minutes
+    else:
+        arguments.update({"from": args.start, "to": args.end})
+    if args.dry_run:
+        return {"dryRun": True, "workItem": arguments}
+    return configured_client().call("add_work_item", arguments, writes=True)
+
+
+def cmd_tools(args):
+    return [
+        {
+            "name": tool["name"],
+            "readOnly": is_read_only(tool),
+            "description": tool.get("description"),
+            "inputSchema": tool.get("inputSchema"),
+        }
+        for tool in configured_client().list_tools()
+    ]
+
+
+def cmd_call(args):
+    try:
+        arguments = json.loads(sys.stdin.read() if args.arguments == "-" else args.arguments)
+    except ValueError as e:
+        raise CliError(f"The arguments are not valid JSON: {e}", EXIT_USAGE) from e
+    if not isinstance(arguments, dict):
+        raise CliError("The arguments must be a JSON object.", EXIT_USAGE)
+
+    client = configured_client()
+    tool = next((x for x in client.list_tools() if x["name"] == args.tool), None)
+    if tool is None:
+        raise CliError(
+            f"There is no tool named {args.tool}, or you do not have permission to use it. "
+            "See: legispace-cli tools", EXIT_NOT_FOUND)
+    if not is_read_only(tool) and not args.allow_write:
+        raise CliError(
+            f"{args.tool} changes data in LegiSpace. Get the user's approval, then add --allow-write.",
+            EXIT_USAGE)
+    return client.call(args.tool, arguments, writes=not is_read_only(tool))
+
+
+def is_read_only(tool):
+    return (tool.get("annotations") or {}).get("readOnlyHint") is True
+
+
+def cmd_settings_show(args):
+    token, token_source = read_setting(TOKEN_KEY)
+    url, url_source = read_setting(URL_KEY)
+    return {
+        "configured": bool(token and url),
+        "url": url,
+        "urlSource": url_source,
+        "token": mask(token) if token else None,
+        "tokenSource": token_source,
+    }
+
+
+def cmd_settings_set(args):
+    # Address and token are only ever set together, so that a stored token cannot be redirected
+    # to another server by changing the address alone.
+    token = (sys.stdin.read() if args.token == "-" else args.token).strip()
+    url = args.url.strip()
+    tools = Client(url, token).list_tools()
+    run_appenv("set", TOKEN_KEY, token)
+    run_appenv("set", URL_KEY, url)
+    return {"saved": True, "url": url, "token": mask(token), "availableTools": len(tools)}
+
+
+def cmd_settings_test(args):
+    return {"ok": True, "availableTools": [tool["name"] for tool in configured_client().list_tools()]}
+
+
+def cmd_settings_delete(args):
+    stored = read_env_file()
+    for name in (TOKEN_KEY, URL_KEY):
+        if name in stored:
+            run_appenv("delete", name)
+    return {"deleted": True, "note": "The token stays valid until it is removed in LegiSpace."}
+
+
+# --- Command line -----------------------------------------------------------
+
+
+def iso_date(value):
+    try:
+        return datetime.datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a date in the format YYYY-MM-DD") from None
+
+
+def time_of_day(value):
+    try:
+        return datetime.datetime.strptime(value, "%H:%M").strftime("%H:%M")
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a time in the format HH:MM") from None
+
+
+def number(minimum, maximum=None):
+    def parse(value):
+        try:
+            parsed = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{value!r} is not a whole number") from None
+        if parsed < minimum or (maximum is not None and parsed > maximum):
+            limits = f"at least {minimum}" if maximum is None else f"between {minimum} and {maximum}"
+            raise argparse.ArgumentTypeError(f"must be {limits}")
+        return parsed
+    return parse
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="legispace-cli", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"legispace-cli {VERSION}")
+    commands = parser.add_subparsers(dest="command", metavar="<command>")
+    commands.required = True
+
+    def group(name, text):
+        subcommands = commands.add_parser(name, help=text, description=text).add_subparsers(
+            dest="subcommand", metavar="<subcommand>")
+        subcommands.required = True
+        return subcommands
+
+    def command(parent, name, handler, text):
+        subparser = parent.add_parser(name, help=text, description=text)
+        subparser.set_defaults(handler=handler)
+        return subparser
+
+    record_id = number(1)
+
+    p = command(commands, "overview", cmd_overview, "Deadlines, hours this week and old unbilled work")
+    p.add_argument("--date", type=iso_date, help="the user's current date; default is today in Prague")
+
+    client = group("client", "Search and read clients")
+    p = command(client, "search", cmd_client_search, "Search clients by name")
+    p.add_argument("name")
+    p.add_argument("--limit", type=number(1, 50), default=10, help="1-50, default 10")
+    p = command(client, "find", cmd_client_find, "Find clients by exact business ID (IČO)")
+    p.add_argument("business_id")
+    for name, handler, text in (
+            ("get", cmd_client_get, "Name, business ID and contacts"),
+            ("profile", cmd_client_profile, "Full profile: contacts, tags, cases, invoices, unbilled work"),
+            ("cases", cmd_client_cases, "Active and inactive cases of a client")):
+        command(client, name, handler, text).add_argument("client_id", type=record_id)
+
+    case = group("case", "Search and read cases")
+    p = command(case, "search", cmd_case_search, "Search cases by name")
+    p.add_argument("name")
+    p.add_argument("--client", type=record_id, metavar="ID", help="only cases of this client")
+    p.add_argument("--status", action="append", choices=CASE_STATUSES, help="repeat for more statuses")
+    p.add_argument("--limit", type=number(1, 20), default=5, help="1-20, default 5")
+    command(case, "get", cmd_case_get, "Case detail with reminders").add_argument("case_id", type=record_id)
+
+    work_item = group("work-item", "Report time")
+    p = command(work_item, "add", cmd_work_item_add, "Report your time on a case (changes data)")
+    p.add_argument("--case", type=record_id, required=True, metavar="ID")
+    p.add_argument("--date", type=iso_date, required=True, metavar="YYYY-MM-DD")
+    p.add_argument("--activity", required=True, metavar="TEXT", help="description of the work done")
+    p.add_argument("--minutes", type=number(1), help="time spent; instead of --from and --to")
+    p.add_argument("--from", dest="start", type=time_of_day, metavar="HH:MM")
+    p.add_argument("--to", dest="end", type=time_of_day, metavar="HH:MM")
+    p.add_argument("--dry-run", action="store_true", help="print what would be sent, change nothing")
+
+    command(commands, "tools", cmd_tools, "List every operation the server offers this user")
+    p = command(commands, "call", cmd_call, "Call an operation that has no command of its own")
+    p.add_argument("tool")
+    p.add_argument("arguments", nargs="?", default="{}", help="JSON object, or - for stdin")
+    p.add_argument("--allow-write", action="store_true", help="required for operations that change data")
+
+    settings = group("settings", "LegiSpace address and token")
+    command(settings, "show", cmd_settings_show, "Show the settings with the token masked")
+    p = command(settings, "set", cmd_settings_set, "Check the address and token, then store them")
+    p.add_argument("--url", required=True, help=f"full LegiSpace MCP address, {URL_FORMAT}")
+    p.add_argument("--token", required=True, help="permanent token, or - for stdin")
+    command(settings, "test", cmd_settings_test, "Check that LegiSpace accepts the token")
+    command(settings, "delete", cmd_settings_delete, "Delete the stored address and token")
+
+    return parser
+
+
+def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    args = build_parser().parse_args()
+    try:
+        result = args.handler(args)
+    except CliError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return e.exit_code
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        # The reader (for example `head`) closed the pipe early
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
